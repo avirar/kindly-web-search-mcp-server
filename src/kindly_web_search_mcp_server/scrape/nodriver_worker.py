@@ -716,6 +716,7 @@ async def _fetch_html(
         raise RuntimeError(
             "nodriver is required for universal HTML loading. Install with: pip install nodriver"
         ) from exc
+    cdp = uc.cdp
     started = time.monotonic()
     browser = None
     page = None
@@ -796,6 +797,43 @@ async def _fetch_html(
             },
         )
 
+    async def _try_dismiss_turnstile() -> bool:
+        try:
+            body = await page.evaluate("document.body && document.body.innerHTML || ''")
+            if not isinstance(body, str) or not any(x in body for x in (
+                "cf-turnstile", "challenges.cloudflare.com",
+                "Activate and hold", "Verify you are human",
+            )):
+                return False
+
+            _emit_diag("worker.turnstile", "Turnstile challenge detected", {})
+            for retry in range(4):
+                await asyncio.sleep(0.75)
+                iframe = await page.query_selector('iframe[src*="challenges.cloudflare.com"]')
+                if iframe:
+                    await iframe.mouse_click()
+                    break
+                widget = await page.query_selector('.cf-turnstile')
+                if widget:
+                    await widget.mouse_click()
+                    break
+
+            for i in range(6):
+                await asyncio.sleep(1.0)
+                fresh = page.get_content()
+                if asyncio.iscoroutine(fresh):
+                    fresh = await fresh
+                if not any(x in str(fresh or "") for x in (
+                    "challenges.cloudflare.com", "cf-turnstile",
+                    "Just a moment", "Activate and hold",
+                )):
+                    _emit_diag("worker.turnstile", "Challenge resolved", {"wait_s": i + 1})
+                    return True
+            return False
+        except Exception as e:
+            _emit_diag("worker.turnstile", "Dismiss attempt failed", {"error": type(e).__name__})
+            return False
+
     async def _navigate_and_extract() -> str:
         nonlocal page, ref_page
         _emit_diag(
@@ -809,6 +847,8 @@ async def _fetch_html(
 
         page = await browser.get(url)
         await asyncio.sleep(wait_seconds)
+
+        await _try_dismiss_turnstile()
 
         getter = getattr(page, "get_content", None)
         if callable(getter):

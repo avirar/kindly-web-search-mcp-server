@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from .chromium_pool import get_chromium_pool, reuse_enabled
 from .extract import extract_content_as_markdown
+from .nodriver_worker import _resolve_user_agent
 from .sanitize import sanitize_markdown
 from ..utils.diagnostics import (
     Diagnostics,
@@ -540,6 +541,9 @@ async def fetch_html_via_nodriver(
     - The worker writes only HTML to stdout; all incidental output is discarded in the worker.
     """
 
+    browser_executable_path = _resolve_browser_executable_path()
+    resolved_ua = _resolve_user_agent(browser_executable_path)
+
     base_cmd = [
         sys.executable,
         "-m",
@@ -547,7 +551,7 @@ async def fetch_html_via_nodriver(
         "--url",
         url,
         "--user-agent",
-        config.user_agent,
+        resolved_ua,
         "--wait-seconds",
         str(config.wait_seconds),
     ]
@@ -560,7 +564,7 @@ async def fetch_html_via_nodriver(
     if use_pool:
         try:
             pool = await get_chromium_pool(diagnostics=diagnostics)
-            slot = await pool.acquire(user_agent=config.user_agent, diagnostics=diagnostics)
+            slot = await pool.acquire(user_agent=resolved_ua, diagnostics=diagnostics)
         except Exception as exc:
             if diagnostics:
                 diagnostics.emit(
@@ -589,7 +593,6 @@ async def fetch_html_via_nodriver(
             cmd.extend(["--browser-executable-path", browser_executable_path])
         return cmd
 
-    browser_executable_path = _resolve_browser_executable_path()
     cmd = _compose_cmd(slot)
 
     env = _maybe_add_src_to_pythonpath(dict(os.environ))
@@ -651,7 +654,7 @@ async def fetch_html_via_nodriver(
             {
                 "url": url,
                 "referer": referer or "",
-                "user_agent": config.user_agent,
+                "user_agent": resolved_ua,
                 "wait_seconds": config.wait_seconds,
                 "cmd": active_cmd,
                 "env": mask_env_values(env_snapshot),
@@ -911,7 +914,7 @@ async def fetch_html_via_nodriver(
             )
         await slot.terminate()
         await pool.release(slot, diagnostics=diagnostics)
-        slot = await pool.acquire(user_agent=config.user_agent, diagnostics=diagnostics)
+        slot = await pool.acquire(user_agent=resolved_ua, diagnostics=diagnostics)
         if slot is None:
             raise
         cmd = _compose_cmd(slot)

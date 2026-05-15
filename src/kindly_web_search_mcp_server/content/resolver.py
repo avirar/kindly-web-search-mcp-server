@@ -25,6 +25,11 @@ from .arxiv import (
     fetch_arxiv_paper_markdown,
     parse_arxiv_url,
 )
+from .reddit import (
+    RedditError,
+    fetch_reddit_thread_markdown,
+    parse_reddit_url,
+)
 from ..scrape.universal_html import load_url_as_markdown
 from ..utils.diagnostics import Diagnostics
 
@@ -148,6 +153,27 @@ async def resolve_page_content_markdown(
             # arXiv is PDF-based and the universal HTML loader intentionally skips PDFs, so
             # we return a short Markdown error rather than falling back.
             return f"_Failed to retrieve arXiv content: {type(e).__name__}_\n\nSource: {url}\n"
+
+    try:
+        parse_reddit_url(url)
+    except RedditError:
+        pass
+    else:
+        if diagnostics:
+            diagnostics.emit("resolver.route", "Matched Reddit URL", {"handler": "reddit"})
+        try:
+            return await fetch_reddit_thread_markdown(url)
+        except Exception:
+            if diagnostics:
+                diagnostics.emit(
+                    "resolver.fallback",
+                    "Reddit handler failed; falling back to HTML",
+                    {"handler": "reddit"},
+                )
+            fallback = await load_url_as_markdown(url, diagnostics=diagnostics)
+            if fallback is not None:
+                return fallback
+            return f"_Failed to retrieve Reddit content._\n\nSource: {url}\n"
 
     if diagnostics:
         diagnostics.emit("resolver.route", "Falling back to universal HTML", {"handler": "universal_html"})

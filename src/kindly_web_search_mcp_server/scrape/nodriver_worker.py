@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -473,6 +474,46 @@ def _resolve_snap_backoff_multiplier() -> float:
     return max(1.0, min(value, 20.0))
 
 
+_XVFB_PROC: asyncio.subprocess.Process | None = None
+
+
+def _resolve_use_xvfb() -> bool:
+    raw = (os.environ.get("KINDLY_NODRIVER_USE_XVFB") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    return not os.environ.get("DISPLAY", "").strip()
+
+
+async def _ensure_xvfb() -> None:
+    global _XVFB_PROC
+    if _resolve_use_xvfb() and not os.environ.get("DISPLAY", "").strip():
+        try:
+            disp_num = 99
+            for attempt in range(10):
+                lock_file = f"/tmp/.X{disp_num}-lock"
+                if not os.path.exists(lock_file):
+                    break
+                disp_num += 1
+            os.environ["DISPLAY"] = f":{disp_num}"
+            _XVFB_PROC = await asyncio.create_subprocess_exec(
+                "Xvfb", f":{disp_num}", "-screen", "0", "1920x1080x24",
+                "-ac", "+extension", "RANDR",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _resolve_headless() -> bool:
+    if os.environ.get("DISPLAY", "").strip():
+        return False
+    return True
+
+
 def _build_chromium_launch_args(
     *,
     base_browser_args: list[str],
@@ -481,23 +522,31 @@ def _build_chromium_launch_args(
     host: str,
     port: int,
     sandbox_enabled: bool,
+    headless: bool = True,
 ) -> list[str]:
-    args: list[str] = [
+    args: list[str] = []
+    if headless:
+        args.append("--headless=new")
+    args += [
         # Ensure we only bind DevTools to loopback.
         f"--remote-debugging-host={host}",
         f"--remote-debugging-port={port}",
         f"--user-data-dir={user_data_dir}",
-        # Keep consistent with our previous nodriver.start() behavior.
-        "--headless=new",
         "--window-size=1920,1080",
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
+        "--disable-features=UserAgentClientHint",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-component-update",
+        "--disable-breakpad",
+        "--disable-background-networking",
+        "--disable-sync",
         "--disable-logging",
         "--log-level=3",
         f"--user-agent={user_agent}",
         *([] if sandbox_enabled else ["--no-sandbox"]),
     ]
-
     # Append the base args last to preserve existing behavior (and allow overrides),
     # while avoiding duplicates that can confuse Chromium.
     for item in base_browser_args:
@@ -593,6 +642,45 @@ async def _wait_for_devtools_ready(
     raise RuntimeError("DevTools endpoint did not become ready in time")
 
 
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def _get_chromium_version(browser_path: str) -> str | None:
+    try:
+        result = subprocess.run(
+            [browser_path, "--version"], capture_output=True, text=True, timeout=5
+        )
+        match = re.search(r"Chromium (?:browser )?(\d+)", result.stdout, re.IGNORECASE)
+        if not match:
+            match = re.search(r"Chrome (?:for Testing )?(\d+)", result.stdout)
+        if match:
+            return match.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_user_agent(browser_executable_path: str | None) -> str:
+    from_env = (os.environ.get("KINDLY_NODRIVER_USER_AGENT") or "").strip()
+    if from_env:
+        return from_env
+
+    if browser_executable_path:
+        version = _get_chromium_version(browser_executable_path)
+        if version:
+            return (
+                f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                f"AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{version} Safari/537.36"
+            )
+
+    return DEFAULT_USER_AGENT
+
+
 async def _fetch_html(
     url: str,
     *,
@@ -628,8 +716,6 @@ async def _fetch_html(
         raise RuntimeError(
             "nodriver is required for universal HTML loading. Install with: pip install nodriver"
         ) from exc
-    cdp = uc.cdp
-
     started = time.monotonic()
     browser = None
     page = None
@@ -642,6 +728,8 @@ async def _fetch_html(
     sandbox_enabled = _resolve_sandbox_enabled()
     # Always resolve the browser executable path so we can pass it to uc.start()
     resolved_browser_executable_path = _resolve_browser_executable_path(browser_executable_path)
+    # Resolve user-agent: env var > auto-detect from Chromium > default
+    resolved_user_agent = _resolve_user_agent(resolved_browser_executable_path)
     is_snap = False
     attempts = 1
     base_backoff_seconds = 0.0
@@ -683,7 +771,7 @@ async def _fetch_html(
             "--log-level=3",
             "--disable-background-timer-throttling",
             "--disable-renderer-backgrounding",
-            f"--user-agent={user_agent}",
+            f"--user-agent={resolved_user_agent}",
         ]
         _emit_diag(
             "worker.browser_args",
@@ -708,116 +796,18 @@ async def _fetch_html(
             },
         )
 
-    async def _ensure_reuse_page():
-        await browser.update_targets()
-        page_targets = [
-            target
-            for target in browser.targets
-            if getattr(target, "type_", None) == "page"
-        ]
-        target_details = []
-        for target in page_targets[:5]:
-            info = getattr(target, "target", None)
-            target_details.append(
-                {
-                    "id": getattr(target, "target_id", None),
-                    "url": getattr(info, "url", None) if info is not None else None,
-                }
-            )
-        _emit_diag(
-            "worker.reuse_targets",
-            "Resolved pooled targets",
-            {"page_targets": len(page_targets), "targets": target_details},
-        )
-        if page_targets:
-            return page_targets[0]
-
-        try:
-            target_id = await browser.connection.send(
-                cdp.target.create_target(
-                    "about:blank", new_window=False, enable_begin_frame_control=True
-                )
-            )
-        except Exception as exc:
-            _emit_diag(
-                "worker.reuse_target_failed",
-                "Failed to create pooled target",
-                {
-                    "error": type(exc).__name__,
-                    "detail": str(exc),
-                },
-            )
-            raise RuntimeError(
-                "Failed to create pooled target; pooled browser may be unavailable."
-            ) from exc
-        _emit_diag(
-            "worker.reuse_target_created",
-            "Created pooled target",
-            {"target_id": target_id},
-        )
-
-        for attempt in range(3):
-            await browser.update_targets()
-            for target in browser.targets:
-                if (
-                    getattr(target, "type_", None) == "page"
-                    and getattr(target, "target_id", None) == target_id
-                ):
-                    return target
-            if attempt < 2:
-                await asyncio.sleep(0.1 * (2**attempt))
-
-        raise RuntimeError(
-            f"Created target {target_id} but no page targets were discovered."
-        )
-
-    async def _navigate_tab(tab, target_url: str) -> None:
-        target_id = getattr(tab, "target_id", None)
-        tab._browser = browser
-        _emit_diag(
-            "worker.navigate_cdp_start",
-            "Starting CDP navigation",
-            {"target_id": target_id, "url": target_url},
-        )
-        try:
-            frame_id, *_ = await tab.send(cdp.page.navigate(target_url))
-        except Exception as exc:
-            _emit_diag(
-                "worker.navigate_cdp_failed",
-                "CDP navigation failed",
-                {"target_id": target_id, "url": target_url, "error": type(exc).__name__},
-            )
-            raise
-        if frame_id:
-            tab.frame_id = frame_id
-        else:
-            _emit_diag(
-                "worker.navigate_cdp_no_frame",
-                "CDP navigation returned no frame_id",
-                {"target_id": target_id, "url": target_url},
-            )
-
     async def _navigate_and_extract() -> str:
         nonlocal page, ref_page
         _emit_diag(
             "worker.navigate_start",
             "Starting navigation",
-            {"url": url, "referer": referer or "", "wait_seconds": wait_seconds},
+            {"url": url, "referer": referer or "", "wait_seconds": wait_seconds, "reuse": reuse_requested},
         )
-        if reuse_requested:
-            reuse_page = await _ensure_reuse_page()
-            if referer:
-                ref_page = reuse_page
-                await _navigate_tab(reuse_page, referer)
-                await asyncio.sleep(0.25)
-            page = reuse_page
-            await _navigate_tab(reuse_page, url)
-        else:
-            if referer:
-                ref_page = await browser.get(referer)
-                await asyncio.sleep(0.25)
+        if referer:
+            ref_page = await browser.get(referer)
+            await asyncio.sleep(0.25)
 
-            page = await browser.get(url)
+        page = await browser.get(url)
         await asyncio.sleep(wait_seconds)
 
         getter = getattr(page, "get_content", None)
@@ -948,12 +938,19 @@ async def _fetch_html(
     if user_data_dir:
         user_data_dir_cm = contextlib.nullcontext(user_data_dir)
     else:
-        user_data_dir_cm = tempfile.TemporaryDirectory(
-            prefix="kindly-nodriver-", ignore_cleanup_errors=True
-        )
+        persist_dir = (os.environ.get("KINDLY_NODRIVER_PERSIST_PROFILE_DIR") or "").strip()
+        if persist_dir:
+            os.makedirs(persist_dir, exist_ok=True)
+            user_data_dir_cm = contextlib.nullcontext(persist_dir)
+        else:
+            user_data_dir_cm = tempfile.TemporaryDirectory(
+                prefix="kindly-nodriver-", ignore_cleanup_errors=True
+            )
     with user_data_dir_cm as resolved_user_data_dir:
         try:
             last_start_error: BaseException | None = None
+            await _ensure_xvfb()
+            headless = _resolve_headless()
             for attempt in range(attempts):
                 try:
                     host = "127.0.0.1"
@@ -966,10 +963,11 @@ async def _fetch_html(
                     chromium_args = _build_chromium_launch_args(
                         base_browser_args=base_browser_args,
                         user_data_dir=resolved_user_data_dir,
-                        user_agent=user_agent,
+                        user_agent=resolved_user_agent,
                         host=host,
                         port=port,
                         sandbox_enabled=sandbox_enabled,
+                        headless=headless,
                     )
                     _emit_diag(
                         "worker.launch_args",

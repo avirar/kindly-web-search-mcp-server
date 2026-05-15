@@ -19,6 +19,19 @@ DEFAULT_ACQUIRE_TIMEOUT_SECONDS = 30.0
 POOL_HEALTH_TIMEOUT_SECONDS = 2.0
 
 
+class _PersistDir:
+    def __init__(self, path: str) -> None:
+        self.name = path
+
+    def cleanup(self) -> None:
+        pass
+
+
+def _resolve_persist_profile_dir() -> str | None:
+    raw = (os.environ.get("KINDLY_NODRIVER_PERSIST_PROFILE_DIR") or "").strip()
+    return raw or None
+
+
 def _resolve_reuse_enabled() -> bool:
     raw = (os.environ.get("KINDLY_NODRIVER_REUSE_BROWSER") or "").strip().lower()
     if raw in ("0", "false", "no", "off"):
@@ -99,7 +112,7 @@ def _resolve_browser_executable_path() -> str | None:
 
 
 def _default_user_agent() -> str:
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    return worker._resolve_user_agent(None)
 
 
 def _base_browser_args(user_agent: str, sandbox_enabled: bool) -> list[str]:
@@ -108,6 +121,13 @@ def _base_browser_args(user_agent: str, sandbox_enabled: bool) -> list[str]:
         *([] if sandbox_enabled else ["--no-sandbox"]),
         "--disable-dev-shm-usage",
         "--disable-blink-features=AutomationControlled",
+        "--disable-features=UserAgentClientHint",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-component-update",
+        "--disable-breakpad",
+        "--disable-background-networking",
+        "--disable-sync",
         "--disable-logging",
         "--log-level=3",
         "--disable-background-timer-throttling",
@@ -122,7 +142,7 @@ class ChromiumSlot:
     host: str = "127.0.0.1"
     port: int | None = None
     proc: asyncio.subprocess.Process | None = None
-    user_data_dir: tempfile.TemporaryDirectory[str] | None = None
+    user_data_dir: tempfile.TemporaryDirectory[str] | _PersistDir | None = None
     browser_executable_path: str | None = None
     last_started: float | None = None
 
@@ -191,10 +211,18 @@ class ChromiumSlot:
             devtools_ready_timeout_seconds *= worker._resolve_snap_backoff_multiplier()
 
         if self.user_data_dir is None:
-            self.user_data_dir = tempfile.TemporaryDirectory(
-                prefix="kindly-nodriver-pool-", ignore_cleanup_errors=True
-            )
+            persist_dir = _resolve_persist_profile_dir()
+            if persist_dir:
+                os.makedirs(persist_dir, exist_ok=True)
+                self.user_data_dir = _PersistDir(persist_dir)
+            else:
+                self.user_data_dir = tempfile.TemporaryDirectory(
+                    prefix="kindly-nodriver-pool-", ignore_cleanup_errors=True
+                )
         self.port = _pick_port(self.host, port_range)
+
+        await worker._ensure_xvfb()
+        headless = worker._resolve_headless()
 
         args = worker._build_chromium_launch_args(
             base_browser_args=_base_browser_args(user_agent, sandbox_enabled),
@@ -203,6 +231,7 @@ class ChromiumSlot:
             host=self.host,
             port=self.port,
             sandbox_enabled=sandbox_enabled,
+            headless=headless,
         )
         if diagnostics:
             diagnostics.emit(

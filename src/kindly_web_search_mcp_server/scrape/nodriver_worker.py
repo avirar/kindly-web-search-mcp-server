@@ -474,43 +474,7 @@ def _resolve_snap_backoff_multiplier() -> float:
     return max(1.0, min(value, 20.0))
 
 
-_XVFB_PROC: asyncio.subprocess.Process | None = None
-
-
-def _resolve_use_xvfb() -> bool:
-    raw = (os.environ.get("KINDLY_NODRIVER_USE_XVFB") or "").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return False
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    return not os.environ.get("DISPLAY", "").strip()
-
-
-async def _ensure_xvfb() -> None:
-    global _XVFB_PROC
-    if _resolve_use_xvfb() and not os.environ.get("DISPLAY", "").strip():
-        try:
-            disp_num = 99
-            for attempt in range(10):
-                lock_file = f"/tmp/.X{disp_num}-lock"
-                if not os.path.exists(lock_file):
-                    break
-                disp_num += 1
-            os.environ["DISPLAY"] = f":{disp_num}"
-            _XVFB_PROC = await asyncio.create_subprocess_exec(
-                "Xvfb", f":{disp_num}", "-screen", "0", "1920x1080x24",
-                "-ac", "+extension", "RANDR",
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
-
-
 def _resolve_headless() -> bool:
-    if os.environ.get("DISPLAY", "").strip():
-        return False
     return True
 
 
@@ -989,8 +953,7 @@ async def _fetch_html(
     with user_data_dir_cm as resolved_user_data_dir:
         try:
             last_start_error: BaseException | None = None
-            await _ensure_xvfb()
-            headless = _resolve_headless()
+            headless = True
             for attempt in range(attempts):
                 try:
                     host = "127.0.0.1"

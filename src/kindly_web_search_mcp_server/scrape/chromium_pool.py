@@ -221,8 +221,7 @@ class ChromiumSlot:
                 )
         self.port = _pick_port(self.host, port_range)
 
-        await worker._ensure_xvfb()
-        headless = worker._resolve_headless()
+        headless = True
 
         args = worker._build_chromium_launch_args(
             base_browser_args=_base_browser_args(user_agent, sandbox_enabled),
